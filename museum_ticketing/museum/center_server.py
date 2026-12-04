@@ -15,6 +15,7 @@ import os
 import threading
 import time
 
+from . import cash as cash_domain
 from .common import (
     ApiError,
     App,
@@ -54,6 +55,8 @@ def default_center_state():
         "tickets": {},     # ticket_id -> ticket document
         "requests": {},    # request_id -> workflow record
         "checkin_events": {},  # event_id -> event
+        # 现金交班：凭单收件箱 / 班次索引 / 结算单 / 班次占用
+        "cash": cash_domain.default_center_cash_state(),
     }
 
 
@@ -187,8 +190,33 @@ class Center:
                 except Exception:  # noqa: BLE001
                     import traceback
                     traceback.print_exc()
+                try:
+                    self._cash_recovery()
+                except Exception:  # noqa: BLE001
+                    import traceback
+                    traceback.print_exc()
         t = threading.Thread(target=loop, name="center-recovery", daemon=True)
         t.start()
+
+    def _cash_recovery(self):
+        """Re-run voucher chain verification and issue any ready settlements.
+
+        Cheap no-op when no cash vouchers / pending settlements exist.
+        """
+        st = self.store.read()
+        cash = st.get("cash")
+        if not isinstance(cash, dict):
+            return
+        # Chain verify states are persisted at voucher acceptance; the only
+        # recovery work after a restart is issuing PENDING settlements whose
+        # evidence has since become complete.
+        pending = [r for r in cash.get("settlements", {}).values()
+                   if r.get("status") == "PENDING"]
+        if not pending:
+            return
+        issued = self.store.mutate(lambda state: cash_domain.cash_recovery(state))
+        if issued:
+            self.log(f"cash recovery: settlements issued {issued}")
 
     def stop(self):
         self._stop.set()
@@ -765,6 +793,113 @@ class Center:
         @app.route("GET", "/admin/state")
         def admin_state(_req):
             return {"ok": True, "state": self.store.read()}
+
+        self._register_cash_routes()
+
+    # ------------------------------------------------------- cash finance API
+    def _register_cash_routes(self):
+        import copy as _copy
+
+        app = self.app
+
+        def commit(fn):
+            result = self.store.mutate(fn)
+            return _copy.deepcopy(result)
+
+        @app.route("POST", "/cash/vouchers")
+        def cash_submit_voucher(req):
+            result = commit(lambda state: cash_domain.accept_voucher(state, req.body))
+            self.log(f"cash voucher received: {result['voucher_id']} "
+                     f"W={result['window_id']} seq={result['shift_seq']} "
+                     f"verify={result.get('verify_state')} "
+                     f"dup={result.get('duplicate')} prefix={result.get('chain_verified_prefix')} "
+                     f"issued={result.get('settlements_issued')}")
+            return result
+
+        @app.route("GET", "/cash/vouchers")
+        def cash_list_vouchers(_req):
+            st = self.store.read()
+            cash = cash_domain.ensure_center_cash(st)
+            return {"ok": True,
+                    "vouchers": [cash_domain.voucher_view(r)
+                                 for r in sorted(cash["vouchers"].values(),
+                                                 key=lambda r: (r["voucher"]["window_id"],
+                                                                r["voucher"]["shift_seq"]))]}
+
+        @app.route("GET", "/cash/vouchers/{voucher_id}")
+        def cash_get_voucher(req):
+            st = self.store.read()
+            cash = cash_domain.ensure_center_cash(st)
+            rec = cash["vouchers"].get(req.params["voucher_id"])
+            if rec is None:
+                raise ApiError(404, "VOUCHER_NOT_FOUND", req.params["voucher_id"])
+            return {"ok": True, "voucher": cash_domain.voucher_view(rec),
+                    "document": rec["voucher"]}
+
+        @app.route("POST", "/cash/shift-status")
+        def cash_shift_status_post(req):
+            refs = req.body.get("shifts")
+            if not isinstance(refs, list) or not refs:
+                raise ApiError(400, "EMPTY_SHIFTS",
+                               "body 需含 shifts: [{window_id, shift_seq}]")
+            result = commit(lambda state: {
+                "ok": True,
+                "shifts": cash_domain.build_shift_statuses(state, refs, refresh=True)})
+            return result
+
+        @app.route("GET", "/cash/shift-status")
+        def cash_shift_status_get(req):
+            q = req.query
+            wid = q.get("window_id")
+            seqs_raw = q.get("seqs", "")
+            if not wid or not seqs_raw:
+                raise ApiError(400, "BAD_QUERY",
+                               "需要 ?window_id=W-Z1&seqs=1,2")
+            refs = []
+            for part in seqs_raw.split(","):
+                part = part.strip()
+                if part:
+                    try:
+                        refs.append({"window_id": wid, "shift_seq": int(part)})
+                    except ValueError:
+                        raise ApiError(400, "BAD_QUERY", f"seqs 中的 {part!r} 不是正整数")
+            if not refs:
+                raise ApiError(400, "BAD_QUERY", "seqs 不能为空")
+            st = self.store.read()
+            return {"ok": True,
+                    "shifts": cash_domain.build_shift_statuses(st, refs)}
+
+        @app.route("GET", "/cash/windows/{window_id}/shifts")
+        def cash_window_shifts(req):
+            return cash_domain.list_window_shifts(self.store.read(),
+                                                 req.params["window_id"])
+
+        @app.route("POST", "/cash/settlements")
+        def cash_create_settlement(req):
+            result = commit(lambda state: cash_domain.register_settlement(state, req.body))
+            s = result["settlement"]
+            self.log(f"cash settlement {s['settlement_id']}: {s['status']} "
+                     f"shifts={len(s['shifts'])} dup={result.get('duplicate')} "
+                     f"blockers={[b.get('code') for b in s.get('blockers', [])]}")
+            return result
+
+        @app.route("GET", "/cash/settlements")
+        def cash_list_settlements(_req):
+            return cash_domain.list_settlements(self.store.read())
+
+        @app.route("GET", "/cash/settlements/{settlement_id}")
+        def cash_get_settlement(req):
+            return cash_domain.get_settlement(self.store.read(),
+                                              req.params["settlement_id"])
+
+        @app.route("POST", "/cash/settlements/{settlement_id}/issue")
+        def cash_issue_settlement(req):
+            sid = req.params["settlement_id"]
+            result = commit(lambda state: cash_domain.reissue_settlement(state, sid))
+            self.log(f"cash settlement {sid} recheck: "
+                     f"issued_now={result.get('issued_now')} "
+                     f"status={result['settlement']['status']}")
+            return result
 
 
 def main(argv=None):

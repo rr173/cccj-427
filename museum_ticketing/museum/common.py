@@ -325,6 +325,10 @@ class App:
 class JsonServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # Default socketserver backlog is 5; a burst of concurrent window/finance
+    # calls (e.g. concurrent cash transactions at shift close) must not reset
+    # connections that are merely waiting to be accepted.
+    request_queue_size = 128
 
 
 def serve(app: App, host: str, port: int) -> JsonServer:

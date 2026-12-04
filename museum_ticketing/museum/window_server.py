@@ -22,6 +22,7 @@ import os
 import threading
 import time
 
+from . import cash as cash_domain
 from .common import (
     ApiError,
     App,
@@ -43,12 +44,15 @@ def default_window_state(window_id: str, zone_id: str):
         "zone_id": zone_id,
         "sessions": {},          # session_id -> session
         "ordinary_tickets": {},  # ticket_id -> {ticket_id, request_id, session_id, qty, buyer, at}
+                                 #   kind=="CASH" rows additionally carry unit_price_cents /
+                                 #   shift_id / refunded_qty; refunded qty releases seats.
         "allocations": {},       # alloc_id -> allocation
         "commands": {},          # op_id -> stored internal response (idempotency)
-        "sales": {},             # sale request_id -> ordinary ticket_id
+        "sales": {},             # sale request_id -> ordinary ticket_id (legacy no-amount)
         "checkin_keys": {},      # checkin request_id -> result summary
         "tombstones": {},        # old ticket_id -> void record
         "outbox": {},            # message_id -> {id,url,payload,attempts,created_at}
+        "cash": cash_domain.default_cash_state(),  # 现金班次/凭单/交易回执
     }
 
 
@@ -92,7 +96,9 @@ class Window:
         occ = 0
         for t in state["ordinary_tickets"].values():
             if t["session_id"] == session_id:
-                occ += int(t["qty"])
+                # 现金票部分退票后 refunded_qty 立即释放席位；无金额普通票
+                # 没有退票字段，按原张数占座。
+                occ += int(t["qty"]) - int(t.get("refunded_qty", 0))
         for a in state["allocations"].values():
             if a["session_id"] == session_id and a["state"] in ACTIVE_ALLOC_STATES:
                 occ += int(a["size"])
@@ -555,8 +561,15 @@ class Window:
             sessions = []
             violations = []
             for sid, sess in st["sessions"].items():
-                ordinary = sum(int(t["qty"]) for t in st["ordinary_tickets"].values()
+                ordinary = sum(int(t["qty"]) - int(t.get("refunded_qty", 0))
+                               for t in st["ordinary_tickets"].values()
                                if t["session_id"] == sid)
+                refunded = sum(int(t.get("refunded_qty", 0))
+                               for t in st["ordinary_tickets"].values()
+                               if t["session_id"] == sid)
+                cash_seats = sum(int(t["qty"]) - int(t.get("refunded_qty", 0))
+                                 for t in st["ordinary_tickets"].values()
+                                 if t["session_id"] == sid and t.get("kind") == "CASH")
                 held = sum(int(a["size"]) for a in st["allocations"].values()
                            if a["session_id"] == sid and a["state"] == "HELD")
                 confirmed = sum(int(a["size"]) for a in st["allocations"].values()
@@ -565,6 +578,7 @@ class Window:
                 sessions.append({
                     "session_id": sid, "title": sess.get("title"),
                     "capacity": sess["capacity"], "ordinary_seats": ordinary,
+                    "cash_seats": cash_seats, "refunded_seats": refunded,
                     "held_group_seats": held, "confirmed_group_seats": confirmed,
                     "occupied": occupied,
                     "available": sess["capacity"] - occupied,
@@ -581,13 +595,109 @@ class Window:
                 if a.get("claim") and a["claim"].get("state") == "CLAIMED"
             ]
             pending_outbox = list(st["outbox"].keys())
+            cash = st.get("cash") or cash_domain.default_cash_state()
+            cash_shifts = sorted(cash.get("shifts", {}).values(), key=lambda s: s["seq"])
+            cash_summary = {
+                "next_seq": cash.get("next_seq", 0),
+                "open_shift_id": next((s["shift_id"] for s in cash_shifts
+                                       if s["state"] == "OPEN"), None),
+                "shifts": [cash_domain.shift_view(s) for s in cash_shifts],
+                "cash_tickets": sum(1 for t in st["ordinary_tickets"].values()
+                                    if t.get("kind") == "CASH"),
+                "cash_vouchers": list(cash.get("vouchers", {}).keys()),
+            }
             return {"ok": not violations, "zone_id": self.zone_id,
                     "sessions": sessions, "violations": violations,
-                    "active_claims": active_claims, "pending_outbox": pending_outbox}
+                    "active_claims": active_claims, "pending_outbox": pending_outbox,
+                    "cash": cash_summary}
 
         @app.route("GET", "/admin/state")
         def admin_state(_req):
             return {"ok": True, "state": self.store.read()}
+
+        self._register_cash_routes()
+
+    # ------------------------------------------------------- cash shift API
+    def _register_cash_routes(self):
+        """现金交班 / 现金售票 / 散客退票 / 凭单与回执查询（全部本地持久化）。"""
+        import copy as _copy
+
+        app = self.app
+        wsum = self.window_id
+        zid = self.zone_id
+
+        def commit(fn):
+            # 现金领域函数在 Store 锁内对同一 state 做校验+提交；路由边界
+            # 深拷贝返回，避免序列化期间与后续事务共享可变引用。
+            result = self.store.mutate(fn)
+            return _copy.deepcopy(result)
+
+        @app.route("POST", "/cash/shifts/open")
+        def cash_open_shift(req):
+            result = commit(lambda state: cash_domain.open_shift(
+                state, wsum, zid, req.body))
+            self.log(f"cash shift open: seq={result['shift']['seq']} "
+                     f"{result['shift']['shift_id']} dup={result.get('duplicate')}")
+            return result
+
+        @app.route("GET", "/cash/current-shift")
+        def cash_current_shift(_req):
+            return cash_domain.current_shift(self.store.read())
+
+        @app.route("GET", "/cash/shifts")
+        def cash_list_shifts(_req):
+            return cash_domain.list_shifts(self.store.read())
+
+        @app.route("GET", "/cash/shifts/{shift_id}")
+        def cash_get_shift(req):
+            return cash_domain.get_shift(self.store.read(), req.params["shift_id"])
+
+        @app.route("POST", "/cash/shifts/{shift_id}/close")
+        def cash_close_shift(req):
+            sid = req.params["shift_id"]
+            result = commit(lambda state: cash_domain.close_shift(state, sid, req.body))
+            v = result["voucher"]
+            self.log(f"cash shift close: {v['voucher_id']} seq={v['shift_seq']} "
+                     f"expected={v['expected_net_cents']} "
+                     f"counted={v['counted_net_cents']} diff={v['difference_cents']} "
+                     f"entries={len(v['entries'])} dup={result.get('duplicate')}")
+            return result
+
+        @app.route("GET", "/cash/vouchers/{voucher_id}")
+        def cash_get_voucher(req):
+            return cash_domain.get_voucher_window(self.store.read(),
+                                                  req.params["voucher_id"])
+
+        @app.route("POST", "/cash/sales")
+        def cash_sell(req):
+            result = commit(lambda state: cash_domain.cash_sale(
+                state, wsum, req.body, self._occupied))
+            t = result["ticket"]
+            self.log(f"cash sale: {result['ticket_id']} x{result['qty']} "
+                     f"@{result['unit_price_cents']} cents amount={result['amount_cents']} "
+                     f"shift={result['shift_id']} req={result['request_id']} "
+                     f"dup={result.get('duplicate')}")
+            return result
+
+        @app.route("POST", "/cash/refunds")
+        def cash_refund(req):
+            result = commit(lambda state: cash_domain.cash_refund(
+                state, wsum, req.body))
+            self.log(f"cash refund: ticket={result['original_ticket_id']} "
+                     f"qty={result['qty']} amount={result['amount_cents']} "
+                     f"-> handling shift {result['handling_shift_id']} "
+                     f"cumrefund={result['cumulative_refunded_qty']} "
+                     f"req={result['request_id']} dup={result.get('duplicate')}")
+            return result
+
+        @app.route("GET", "/cash/receipts/{request_id}")
+        def cash_get_receipt(req):
+            return cash_domain.get_receipt(self.store.read(), req.params["request_id"])
+
+        @app.route("GET", "/cash/tickets/{ticket_id}")
+        def cash_get_ticket(req):
+            return cash_domain.get_cash_ticket(self.store.read(),
+                                               req.params["ticket_id"])
 
     @staticmethod
     def _get_alloc(state: dict, body: dict):

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 runtime/
+runtime-cash/
 run/
 *.log
 demo-run.log
