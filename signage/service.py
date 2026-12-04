@@ -784,6 +784,23 @@ class SignageService:
             }
 
     # ------------------------------------------------------------------ #
+    # Exhibit re-signage scheduling
+    # ------------------------------------------------------------------ #
+    def open_rotation_scheduler(self):
+        """Create an independent rotation scheduler wired to this registry.
+
+        The scheduler keeps its own ``rotation.db``.  Manuscript text for
+        exhibit registration and publication targets is read from this
+        service's editing store, so every screen always binds a *registered*
+        public manuscript version.
+        """
+        from .rotation import RotationScheduler
+
+        return RotationScheduler(
+            self.workdir / "rotation", manuscripts=self.editing
+        )
+
+    # ------------------------------------------------------------------ #
     # Snapshots / restore (demo)
     # ------------------------------------------------------------------ #
     def take_snapshots(self, label: str) -> list[dict[str, Any]]:

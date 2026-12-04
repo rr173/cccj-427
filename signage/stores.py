@@ -125,6 +125,27 @@ class EditingStore(_SqliteStore):
         ).fetchone()
         return dict(row) if row else None
 
+    def resolve_manuscript(
+        self, manuscript_id: str, version: int | None = None
+    ) -> dict[str, Any] | None:
+        """Load one registered public-text version for another subsystem.
+
+        With no ``version``, the newest registered version is used.  Returns
+        ``None`` when the manuscript (or that version) is not registered.
+        """
+        if version is None:
+            row = self.conn.execute(
+                "SELECT * FROM public_texts WHERE manuscript_id=?"
+                " ORDER BY version DESC LIMIT 1",
+                (manuscript_id,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT * FROM public_texts WHERE manuscript_id=? AND version=?",
+                (manuscript_id, version),
+            ).fetchone()
+        return dict(row) if row else None
+
     def add_task(
         self,
         task_id: str,
